@@ -4,6 +4,12 @@
 
 ## Unreleased
 
+- Hooks no longer probe `127.0.0.1:8080` automatically. To use a manually
+  started server on that port, set `OPEN_GUARDRAIL_URL=http://127.0.0.1:8080`.
+  Otherwise, commands such as `guardrailctl hook setup` may start a separate
+  managed daemon. [Restart older managed daemons](api.md#cli-transport)
+  after upgrading so they return the required readiness headers.
+
 - Added [migration-retry-gate](../packs/README.md#migration-retry-gate), a
   manual pre-commit check for database migration retries.
 

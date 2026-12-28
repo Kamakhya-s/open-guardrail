@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -38,9 +39,68 @@ func TestDaemonProcessHelper(t *testing.T) {
 			http.NotFound(w, r)
 			return
 		}
+		w.Header().Set("X-OpenGuardrail-Service", "open-guardrail")
+		w.Header().Set("X-OpenGuardrail-Instance-Id", os.Getenv("OPEN_GUARDRAIL_INSTANCE_ID"))
 		w.WriteHeader(http.StatusOK)
 	})); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestStartProtectsLiveDaemon(t *testing.T) {
+	pid := os.Getpid()
+	start := processStart(pid)
+	if start == "" {
+		t.Fatal("cannot identify test process")
+	}
+	for _, tc := range []struct {
+		name, recordedID, service, instance, wantErr string
+		lookupFailed                                 bool
+	}{
+		{"pre-upgrade", "", "", "", "still running but not ready", false},
+		{"matching instance", "one", "open-guardrail", "one", "", true},
+		{"wrong instance", "one", "open-guardrail", "two", "cannot verify", true},
+		{"missing recorded ID", "", "open-guardrail", "one", "cannot verify", true},
+		{"missing service", "one", "", "one", "cannot verify", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				if tc.service != "" {
+					w.Header().Set("X-OpenGuardrail-Service", tc.service)
+				}
+				if tc.instance != "" {
+					w.Header().Set("X-OpenGuardrail-Instance-Id", tc.instance)
+				}
+				w.WriteHeader(http.StatusOK)
+			}))
+			defer server.Close()
+			manager := &Manager{Dir: t.TempDir()}
+			if tc.lookupFailed {
+				manager.lookupStart = func(int) string { return "" }
+			}
+			record := Runtime{Server: server.URL, InstanceID: tc.recordedID, PID: pid, ProcessStart: start}
+			path := filepath.Join(manager.Dir, "runtime.json")
+			if err := WriteJSON(path, record); err != nil {
+				t.Fatal(err)
+			}
+			if _, ready, err := manager.Status(); err != nil || ready != (tc.wantErr == "") {
+				t.Fatalf("ready=%v err=%v", ready, err)
+			}
+			got, err := manager.Start(t.Context(), filepath.Join(manager.Dir, "must-not-start"), "")
+			if tc.wantErr == "" {
+				if err != nil || got != record {
+					t.Fatalf("expected reuse, got %+v err=%v", got, err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("expected %q, got %v", tc.wantErr, err)
+			} else if tc.lookupFailed && !strings.Contains(err.Error(), path) {
+				t.Fatalf("missing runtime path in start error: %v", err)
+			}
+			var saved Runtime
+			if err := ReadJSON(path, &saved); err != nil || saved != record {
+				t.Fatalf("runtime changed: %+v err=%v", saved, err)
+			}
+		})
 	}
 }
 
@@ -67,7 +127,7 @@ func TestManagedDaemonStartReuseAndStop(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if started.PID <= 0 || started.ProcessStart == "" || started.Executable != binary || started.DataDir != dataDir {
+	if started.InstanceID == "" || started.PID <= 0 || started.ProcessStart == "" || started.Executable != binary || started.DataDir != dataDir {
 		t.Fatalf("incomplete managed runtime: %+v", started)
 	}
 	if recorded, ready, err := manager.Status(); err != nil || !ready || recorded != started {
@@ -79,11 +139,49 @@ func TestManagedDaemonStartReuseAndStop(t *testing.T) {
 	if _, err := manager.Start(ctx, binary, filepath.Join(manager.Dir, "other-data")); err == nil {
 		t.Fatal("start accepted a different data directory for the existing daemon")
 	}
-	if err := manager.Stop(); err != nil {
+	unknown := &Manager{Dir: manager.Dir, lookupStart: func(int) string { return "" }}
+	if err := unknown.Stop(); err == nil || !strings.Contains(err.Error(), "refusing to signal") {
+		t.Fatalf("stop without process identity: %v", err)
+	} else if !strings.Contains(err.Error(), filepath.Join(manager.Dir, "runtime.json")) {
+		t.Fatalf("missing runtime path in stop error: %v", err)
+	}
+	if got, err := unknown.Resolve(ctx, "", false, true); err != nil || got != started.Server {
+		t.Fatalf("lost managed daemon after lookup failure: %q err=%v", got, err)
+	}
+	mismatch := started
+	mismatch.InstanceID += "_wrong"
+	if err := WriteJSON(filepath.Join(manager.Dir, "runtime.json"), mismatch); err != nil {
 		t.Fatal(err)
+	}
+	if _, ready, err := manager.Status(); err != nil || ready {
+		t.Fatalf("wrong instance: ready=%v err=%v", ready, err)
+	}
+	if got, err := manager.Resolve(ctx, "", false, false); err == nil || got != "" {
+		t.Fatalf("resolved wrong instance: %q err=%v", got, err)
+	}
+	// A change in identity format during shutdown must not remove runtime.json.
+	lookups := 0
+	stopping := &Manager{Dir: manager.Dir, lookupStart: func(pid int) string {
+		lookups++
+		if lookups == 2 {
+			if strings.HasPrefix(started.ProcessStart, "proc:") {
+				return "ps fallback"
+			}
+			return "proc:boot:123"
+		}
+		return processStart(pid)
+	}}
+	if err := stopping.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	if lookups < 3 {
+		t.Fatal("stop assumed exit on an inconclusive lookup")
 	}
 	if Ready(ctx, started.Server) {
 		t.Fatal("stopped daemon still serves readiness")
+	}
+	if state := unknown.processState(started); state != processGone {
+		t.Fatalf("exited daemon still blocks restart: %v", state)
 	}
 	if _, err := os.Stat(filepath.Join(manager.Dir, "runtime.json")); !os.IsNotExist(err) {
 		t.Fatalf("stop did not remove runtime state: %v", err)
